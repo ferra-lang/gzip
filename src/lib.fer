@@ -255,14 +255,14 @@ fn dist_extra() -> Vec<i32> {
 struct Inflater {
     pos: i32, // bytes pulled into bitbuf
     bitbuf: u32, // bit accumulator, LSB first; bitbuf < 2^bitcnt
-    bitcnt: i32, // valid bits in bitbuf (<= 7 between calls)
+    bitcnt: i32, // valid bits in bitbuf (the fast decoder may leave up to 17)
     err: bool,
 }
 
 // Read n bits, LSB first. Sets err (and returns 0) when the
-// input is exhausted. After the call bitcnt <= 7, which is
-// what makes byte alignment (stored blocks, the gzip trailer)
-// exact: the next unread byte is always data[pos].
+// input is exhausted. bitbuf may hold whole look-ahead bytes
+// (see inf_decode); inf_align hands them back before a byte
+// boundary matters (stored blocks, the gzip trailer).
 fn inf_bits(inf: &mut Inflater, data: &[u8], n: i32) -> i32 {
     if inf.err {
         return 0;
@@ -361,16 +361,16 @@ fn inf_build(lengths: &Vec<i32>, counts: &mut Vec<i32>, symbols: &mut Vec<i32>) 
 }
 
 // Decode one Huffman symbol, bit by bit (puff-style canonical
-// walk). Returns -1 on error.
-fn inf_decode(
+// walk). Returns -1 on error. Used for codes longer than the
+// fast table and for the small code-length alphabet.
+fn inf_decode_slow(
     inf: &mut Inflater,
     data: &[u8],
     counts: &Vec<i32>,
     symbols: &Vec<i32>,
 ) -> i32 {
     // Bit fetch inlined (was a call + slice per bit: ~4 MB/s).
-    // State lives in locals and is written back on every exit;
-    // bitcnt stays <= 7 between calls, same invariant as inf_bits.
+    // State lives in locals and is written back on every exit.
     if inf.err {
         return 0 - 1;
     }
@@ -419,6 +419,87 @@ fn inf_decode(
     return result;
 }
 
+// Fast Huffman lookup (FAST_BITS wide): entry = (len << 16) | sym
+// indexed by the next FAST_BITS input bits (LSB first), 0 when the
+// code is longer than FAST_BITS or unassigned (-> slow walk).
+const FAST_BITS: i32 = 10;
+const FAST_SIZE: i32 = 1024;
+
+fn inf_fast(counts: &Vec<i32>, symbols: &Vec<i32>) -> Vec<i32> {
+    let mut t: Vec<i32> = Vec::new();
+    let mut i = 0;
+    while i < FAST_SIZE {
+        t.push(0);
+        i += 1;
+    }
+    let mut code = 0;
+    let mut index = 0;
+    let mut len = 1;
+    while len <= FAST_BITS {
+        let n = counts[len];
+        let mut k = 0;
+        while k < n {
+            // Canonical codes are MSB-first; the bit reader is LSB-first.
+            let mut rev = 0;
+            let mut c = code;
+            let mut b = 0;
+            while b < len {
+                rev = (rev << 1) | (c & 1);
+                c = c >> 1;
+                b += 1;
+            }
+            let e = (len << 16) | symbols[index + k];
+            let mut j = rev;
+            while j < FAST_SIZE {
+                t[j] = e;
+                j += 1 << len;
+            }
+            code += 1;
+            k += 1;
+        }
+        index += n;
+        code = code << 1;
+        len += 1;
+    }
+    return t;
+}
+
+// Decode one symbol: table lookup on the next FAST_BITS bits, slow
+// canonical walk for longer codes. Look-ahead bytes stay in bitbuf.
+fn inf_decode(
+    inf: &mut Inflater,
+    data: &[u8],
+    fast: &Vec<i32>,
+    counts: &Vec<i32>,
+    symbols: &Vec<i32>,
+) -> i32 {
+    if inf.err {
+        return 0 - 1;
+    }
+    let n = data.len();
+    while inf.bitcnt < FAST_BITS && inf.pos < n {
+        inf.bitbuf = (inf.bitbuf | ((data[inf.pos] as u32) << inf.bitcnt)) & MASK32;
+        inf.pos += 1;
+        inf.bitcnt += 8;
+    }
+    let e = fast[(inf.bitbuf & 1023u32) as i32];
+    let l = e >> 16;
+    if e != 0 && l <= inf.bitcnt {
+        inf.bitbuf = inf.bitbuf >> l;
+        inf.bitcnt -= l;
+        return e & 65535;
+    }
+    return inf_decode_slow(&mut *inf, data, counts, symbols);
+}
+
+// Give whole unread look-ahead bytes back to the input and drop
+// the partial byte: afterwards the next unread byte is data[pos].
+fn inf_align(inf: &mut Inflater) {
+    inf.pos -= inf.bitcnt >> 3;
+    inf.bitbuf = 0u32;
+    inf.bitcnt = 0;
+}
+
 // One compressed block (fixed or dynamic tables already built).
 // `member_start` is where this gzip member's output begins in
 // `out`: a match distance may not reach back into a previous
@@ -428,8 +509,10 @@ fn inf_block(
     data: &[u8],
     out: &mut Vec<u8>,
     member_start: i32,
+    lit_fast: &Vec<i32>,
     lit_counts: &Vec<i32>,
     lit_symbols: &Vec<i32>,
+    dist_fast: &Vec<i32>,
     dist_counts: &Vec<i32>,
     dist_symbols: &Vec<i32>,
 ) {
@@ -437,9 +520,30 @@ fn inf_block(
     let len_extra = length_extra();
     let dst_bases = dist_bases();
     let dst_extra = dist_extra();
+    let n = data.len();
     let mut done = false;
     while !done && !inf.err {
-        let sym = inf_decode(&mut *inf, &data[0..data.len()], lit_counts, lit_symbols);
+        // Literal fast path inline: a table hit costs no call.
+        // inf_decode handles refill, long codes and end of input.
+        let mut sym = 0 - 1;
+        let mut bitbuf = inf.bitbuf;
+        let mut bitcnt = inf.bitcnt;
+        while bitcnt < FAST_BITS && inf.pos < n {
+            bitbuf = (bitbuf | ((data[inf.pos] as u32) << bitcnt)) & MASK32;
+            inf.pos += 1;
+            bitcnt += 8;
+        }
+        let e = lit_fast[(bitbuf & 1023u32) as i32];
+        let l = e >> 16;
+        if e != 0 && l <= bitcnt {
+            inf.bitbuf = bitbuf >> l;
+            inf.bitcnt = bitcnt - l;
+            sym = e & 65535;
+        } else {
+            inf.bitbuf = bitbuf;
+            inf.bitcnt = bitcnt;
+            sym = inf_decode_slow(&mut *inf, &data[0..data.len()], lit_counts, lit_symbols);
+        }
         if inf.err || sym < 0 {
             inf.err = true;
             return;
@@ -449,32 +553,33 @@ fn inf_block(
                 inf.err = true;
                 return;
             }
-            push_byte(&mut *out, sym as u8);
+            out.push(sym as u8);
         } else if sym == 256 {
             done = true;
         } else if sym <= 285 {
             let li = sym - 257;
             let length = len_bases[li] + inf_bits(&mut *inf, &data[0..data.len()], len_extra[li]);
-            let dsym = inf_decode(&mut *inf, &data[0..data.len()], dist_counts, dist_symbols);
+            let dsym = inf_decode(&mut *inf, &data[0..data.len()], dist_fast, dist_counts, dist_symbols);
             if inf.err || dsym < 0 || dsym > 29 {
                 inf.err = true;
                 return;
             }
             let dist = dst_bases[dsym] + inf_bits(&mut *inf, &data[0..data.len()], dst_extra[dsym]);
-            let available = out.len() - member_start;
-            if inf.err || dist < 1 || dist > 32768 || dist > available {
+            let olen = out.len();
+            if inf.err || dist < 1 || dist > 32768 || dist > olen - member_start {
                 inf.err = true;
                 return;
             }
-            if out.len() + length > MAX_OUTPUT {
+            if olen + length > MAX_OUTPUT {
                 inf.err = true;
                 return;
             }
-            let mut k = 0;
-            while k < length {
-                let b = out[out.len() - dist];
-                push_byte(&mut *out, b);
-                k += 1;
+            let mut from = olen - dist;
+            let end = from + length;
+            while from < end {
+                let b = out[from];
+                out.push(b);
+                from += 1;
             }
         } else {
             inf.err = true;
@@ -496,8 +601,7 @@ fn inf_run(inf: &mut Inflater, data: &[u8], out: &mut Vec<u8>, member_start: i32
         }
         if btype == 0 {
             // Stored: align to byte boundary, LEN/NLEN, copy.
-            inf.bitbuf = 0u32;
-            inf.bitcnt = 0;
+            inf_align(&mut *inf);
             if inf.pos + 4 > data.len() {
                 inf.err = true;
                 return;
@@ -598,7 +702,7 @@ fn inf_run(inf: &mut Inflater, data: &[u8], out: &mut Vec<u8>, member_start: i32
                 let total = hlit + hdist;
                 let mut lengths: Vec<i32> = Vec::new();
                 while lengths.len() < total && !inf.err {
-                    let sym = inf_decode(&mut *inf, &data[0..data.len()], &cl_counts, &cl_symbols);
+                    let sym = inf_decode_slow(&mut *inf, &data[0..data.len()], &cl_counts, &cl_symbols);
                     if inf.err || sym < 0 {
                         inf.err = true;
                         return;
@@ -667,13 +771,17 @@ fn inf_run(inf: &mut Inflater, data: &[u8], out: &mut Vec<u8>, member_start: i32
                 inf.err = true;
                 return;
             }
+            let lit_fast = inf_fast(&lit_counts, &lit_symbols);
+            let dst_fast = inf_fast(&dst_counts, &dst_symbols);
             inf_block(
                 &mut *inf,
                 data,
                 &mut *out,
                 member_start,
+                &lit_fast,
                 &lit_counts,
                 &lit_symbols,
+                &dst_fast,
                 &dst_counts,
                 &dst_symbols,
             );
@@ -682,6 +790,8 @@ fn inf_run(inf: &mut Inflater, data: &[u8], out: &mut Vec<u8>, member_start: i32
             return;
         }
     }
+    // The gzip trailer starts at the next byte boundary.
+    inf_align(&mut *inf);
 }
 
 // ---- gzip container (RFC 1952) ----
