@@ -368,26 +368,55 @@ fn inf_decode(
     counts: &Vec<i32>,
     symbols: &Vec<i32>,
 ) -> i32 {
+    // Bit fetch inlined (was a call + slice per bit: ~4 MB/s).
+    // State lives in locals and is written back on every exit;
+    // bitcnt stays <= 7 between calls, same invariant as inf_bits.
+    if inf.err {
+        return 0 - 1;
+    }
+    let mut bitbuf = inf.bitbuf;
+    let mut bitcnt = inf.bitcnt;
+    let mut pos = inf.pos;
+    let n = data.len();
     let mut code = 0;
     let mut first = 0;
     let mut index = 0;
     let mut len = 1;
-    while len < 16 {
-        code = code | inf_bits(&mut *inf, &data[0..data.len()], 1);
-        if inf.err {
-            return 0 - 1;
+    let mut result = 0 - 1;
+    let mut found = false;
+    while len < 16 && !found && !inf.err {
+        if bitcnt == 0 {
+            if pos >= n {
+                inf.err = true;
+            } else {
+                bitbuf = data[pos] as u32;
+                pos += 1;
+                bitcnt = 8;
+            }
         }
-        let count = counts[len];
-        if code - count < first {
-            return symbols[index + (code - first)];
+        if !inf.err {
+            code = code | ((bitbuf & 1u32) as i32);
+            bitbuf = bitbuf >> 1;
+            bitcnt -= 1;
+            let count = counts[len];
+            if code - count < first {
+                result = symbols[index + (code - first)];
+                found = true;
+            } else {
+                index += count;
+                first = (first + count) << 1;
+                code = code << 1;
+                len += 1;
+            }
         }
-        index += count;
-        first = (first + count) << 1;
-        code = code << 1;
-        len += 1;
     }
-    inf.err = true;
-    return 0 - 1;
+    inf.bitbuf = bitbuf;
+    inf.bitcnt = bitcnt;
+    inf.pos = pos;
+    if !found {
+        inf.err = true;
+    }
+    return result;
 }
 
 // One compressed block (fixed or dynamic tables already built).
